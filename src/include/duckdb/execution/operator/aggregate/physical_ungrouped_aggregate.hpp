@@ -17,6 +17,9 @@
 #include "duckdb/common/unordered_map.hpp"
 
 namespace duckdb {
+struct DynamicFilterData;
+class UngroupedAggregateGlobalSinkState;
+class UngroupedAggregateLocalSinkState;
 
 //! PhysicalUngroupedAggregate is an aggregate operator that can only perform aggregates without any groups
 class PhysicalUngroupedAggregate : public PhysicalOperator {
@@ -26,12 +29,14 @@ public:
 public:
 	PhysicalUngroupedAggregate(PhysicalPlan &physical_plan, vector<LogicalType> types,
 	                           vector<unique_ptr<Expression>> expressions, idx_t estimated_cardinality,
-	                           TupleDataValidityType distinct_validity);
+	                           TupleDataValidityType distinct_validity,
+	                           shared_ptr<DynamicFilterData> dynamic_filter = nullptr);
 
 	//! The aggregates that have to be computed
 	vector<unique_ptr<Expression>> aggregates;
 	unique_ptr<DistinctAggregateData> distinct_data;
 	unique_ptr<DistinctAggregateCollectionInfo> distinct_collection_info;
+	shared_ptr<DynamicFilterData> dynamic_filter;
 
 public:
 	// Source interface
@@ -77,6 +82,7 @@ private:
 	void CombineDistinct(ExecutionContext &context, OperatorSinkCombineInput &input) const;
 	//! Sink the distinct aggregates
 	void SinkDistinct(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const;
+	void UpdateDynamicFilter(UngroupedAggregateGlobalSinkState &gstate, UngroupedAggregateLocalSinkState &lstate) const;
 };
 
 } // namespace duckdb

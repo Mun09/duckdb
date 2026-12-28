@@ -21,6 +21,7 @@
 #include "duckdb/parallel/executor_task.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/execution/operator/aggregate/ungrouped_aggregate_state.hpp"
 
 #include "duckdb/common/atomic.hpp"
@@ -32,10 +33,11 @@ namespace duckdb {
 PhysicalUngroupedAggregate::PhysicalUngroupedAggregate(PhysicalPlan &physical_plan, vector<LogicalType> types,
                                                        vector<unique_ptr<Expression>> expressions,
                                                        idx_t estimated_cardinality,
-                                                       TupleDataValidityType distinct_validity)
+                                                       TupleDataValidityType distinct_validity,
+                                                       shared_ptr<DynamicFilterData> dynamic_filter_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::UNGROUPED_AGGREGATE, std::move(types),
                        estimated_cardinality),
-      aggregates(std::move(expressions)) {
+      aggregates(std::move(expressions)), dynamic_filter(std::move(dynamic_filter_p)) {
 	distinct_collection_info = DistinctAggregateCollectionInfo::Create(aggregates);
 	if (!distinct_collection_info) {
 		return;
@@ -117,6 +119,9 @@ public:
 		if (op.distinct_data) {
 			distinct_state = make_uniq<DistinctAggregateState>(*op.distinct_data, client);
 		}
+		if (op.dynamic_filter) {
+			op.dynamic_filter->Reset();
+		}
 	}
 
 	//! The global aggregate state
@@ -125,6 +130,9 @@ public:
 	bool finished;
 	//! The data related to the distinct aggregates (if there are any)
 	unique_ptr<DistinctAggregateState> distinct_state;
+	mutex dynamic_filter_lock;
+	Value dynamic_filter_bound;
+	bool has_dynamic_filter_bound = false;
 };
 
 ArenaAllocator &GlobalUngroupedAggregateState::CreateAllocator() const {
@@ -279,6 +287,10 @@ public:
 	UngroupedAggregateExecuteState execute_state;
 	//! The local sink states of the distinct aggregates hash tables
 	vector<unique_ptr<LocalSinkState>> radix_states;
+	data_t local_raw_bound[sizeof(uhugeint_t)] = {};
+	string local_string_bound;
+	bool has_local_bound = false;
+	idx_t last_observed_count = 0;
 
 public:
 	void InitializeDistinctAggregates(const PhysicalUngroupedAggregate &op,
@@ -375,6 +387,75 @@ void PhysicalUngroupedAggregate::SinkDistinct(ExecutionContext &context, DataChu
 	}
 }
 
+void PhysicalUngroupedAggregate::UpdateDynamicFilter(UngroupedAggregateGlobalSinkState &gstate,
+                                                     UngroupedAggregateLocalSinkState &lstate) const {
+	auto &aggr_state = lstate.state.state;
+	if (aggr_state.counts[0] == lstate.last_observed_count) {
+		return;
+	}
+	lstate.last_observed_count = aggr_state.counts[0];
+
+	auto &func = aggr_state.functions[0];
+	const auto *state_ptr = aggr_state.aggregate_data[0].get();
+	const auto &result_type = aggregates[0]->GetReturnType();
+	const auto value_read = func.GetCallbacks().state_value_read;
+	Value candidate;
+
+	if (value_read && value_read->IsValid() && value_read->value_width <= sizeof(lstate.local_raw_bound)) {
+		for (idx_t flag_idx = 0; flag_idx < value_read->flag_count; flag_idx++) {
+			if (state_ptr[value_read->flag_offsets[flag_idx]] == 0) {
+				return;
+			}
+		}
+		const auto *value_ptr = state_ptr + value_read->value_offset;
+		if (lstate.has_local_bound && memcmp(lstate.local_raw_bound, value_ptr, value_read->value_width) == 0) {
+			return;
+		}
+		memcpy(lstate.local_raw_bound, value_ptr, value_read->value_width);
+		lstate.has_local_bound = true;
+
+		Vector state_vector(Value::POINTER(CastPointerToValue(aggr_state.aggregate_data[0].get())), count_t(1));
+		Vector result_vector(result_type, 1);
+		AggregateFinalizeInputData finalize_input(func, aggr_state.bind_data[0].get(), lstate.state.allocator);
+		func.GetStateFinalizeCallback()(state_vector, finalize_input, result_vector, 1, 0);
+		FlatVector::SetSize(result_vector, count_t(1));
+		candidate = result_vector.GetValue(0);
+	} else {
+		Vector state_vector(Value::POINTER(CastPointerToValue(aggr_state.aggregate_data[0].get())), count_t(1));
+		Vector result_vector(result_type, 1);
+		AggregateFinalizeInputData finalize_input(func, aggr_state.bind_data[0].get(), lstate.state.allocator);
+		func.GetStateFinalizeCallback()(state_vector, finalize_input, result_vector, 1, 0);
+		UnifiedVectorFormat result_data;
+		result_vector.ToUnifiedFormat(result_data);
+		const auto idx = result_data.sel->get_index(0);
+		if (!result_data.validity.RowIsValid(idx)) {
+			return;
+		}
+		if (result_type.InternalType() == PhysicalType::VARCHAR) {
+			const auto current = UnifiedVectorFormat::GetData<string_t>(result_data)[idx];
+			if (lstate.has_local_bound && current.GetSize() == lstate.local_string_bound.size() &&
+			    memcmp(current.GetData(), lstate.local_string_bound.data(), current.GetSize()) == 0) {
+				return;
+			}
+			lstate.local_string_bound.assign(current.GetData(), current.GetSize());
+			lstate.has_local_bound = true;
+		}
+		candidate = result_vector.GetValue(0);
+	}
+
+	if (candidate.IsNull()) {
+		return;
+	}
+	lock_guard<mutex> guard(gstate.dynamic_filter_lock);
+	if (gstate.has_dynamic_filter_bound &&
+	    !DynamicFilterData::CompareValue(dynamic_filter->comparison_type, gstate.dynamic_filter_bound, candidate)) {
+		return;
+	}
+	gstate.dynamic_filter_bound = candidate;
+	gstate.has_dynamic_filter_bound = true;
+	dynamic_filter->SetValue(std::move(candidate));
+}
+
 SinkResultType PhysicalUngroupedAggregate::Sink(ExecutionContext &context, DataChunk &chunk,
                                                 OperatorSinkInput &input) const {
 	auto &sink = input.local_state.Cast<UngroupedAggregateLocalSinkState>();
@@ -387,6 +468,10 @@ SinkResultType PhysicalUngroupedAggregate::Sink(ExecutionContext &context, DataC
 	}
 
 	sink.execute_state.Sink(sink.state, chunk);
+	if (dynamic_filter) {
+		auto &gstate = input.global_state.Cast<UngroupedAggregateGlobalSinkState>();
+		UpdateDynamicFilter(gstate, sink);
+	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
 

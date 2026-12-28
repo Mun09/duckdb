@@ -300,7 +300,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalAggregate &op) {
 	if (op.groups.empty() && op.grouping_sets.size() <= 1) {
 		// no groups: use the dedicated ungrouped aggregate path
 		auto &group_by = Make<PhysicalUngroupedAggregate>(op.types, std::move(op.expressions), op.estimated_cardinality,
-		                                                  op.distinct_validity);
+		                                                  op.distinct_validity, std::move(op.dynamic_filter));
 		group_by.children.push_back(plan);
 		return group_by;
 	}

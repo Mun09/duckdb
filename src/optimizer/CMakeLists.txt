@@ -25,6 +25,7 @@ set(OPTIMIZER_AGGREGATE_PLACEMENT
     apply_functional_dependencies.cpp
     group_by_top_key.cpp
     materialized_aggregate_reuse.cpp
+    min_max_dynamic_filter.cpp
     multi_stage_aggregate_rewriter.cpp
     partial_aggregate_pushdown.cpp
     scalar_aggregate_merger.cpp

@@ -15,6 +15,7 @@
 #include "duckdb/parser/group_by_node.hpp"
 
 namespace duckdb {
+struct DynamicFilterData;
 
 //! LogicalAggregate represents an aggregate operation with (optional) GROUP BY
 //! operator.
@@ -46,6 +47,7 @@ public:
 	TupleDataValidityType distinct_validity;
 	//! Whether each group takes its first row in input order (DISTINCT ON without ORDER BY)
 	bool preserve_input_order = false;
+	shared_ptr<DynamicFilterData> dynamic_filter;
 
 public:
 	InsertionOrderPreservingMap<string> ParamsToString() const override;

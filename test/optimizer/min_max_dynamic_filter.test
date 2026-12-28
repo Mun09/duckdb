@@ -1,0 +1,531 @@
+# name: test/optimizer/min_max_dynamic_filter.test
+# description: Test dynamic filter pushdown and row group reordering for ungrouped MIN/MAX aggregates
+# group: [optimizer]
+
+statement ok
+CREATE TABLE big_t AS SELECT i::BIGINT AS k, (i % 100)::INTEGER AS v FROM range(600000) t(i);
+
+statement ok
+CREATE TABLE rev_t AS SELECT (600000 - i)::BIGINT AS k, (i % 100)::INTEGER AS v FROM range(600000) t(i);
+
+statement ok
+CREATE TABLE shuffled_t AS SELECT ((i * 7919) % 600000)::BIGINT AS k, (i % 100)::INTEGER AS v FROM range(600000) t(i);
+
+statement ok
+CREATE TABLE str_t AS SELECT printf('%08d', 600000 - i) AS s, printf('same_prefix_%016d', 600000 - i) AS ls, (i % 100)::INTEGER AS v FROM range(600000) t(i);
+
+statement ok
+CREATE TABLE small_t AS SELECT (i + 3)::INTEGER AS v FROM range(3) t(i);
+
+statement ok
+CREATE TABLE int_t AS SELECT i::INTEGER AS k, (i % 100)::INTEGER AS v FROM range(300000) t(i);
+
+statement ok
+CREATE TABLE null_groups AS
+SELECT CASE WHEN i < 200000 THEN NULL ELSE i::BIGINT END AS k, (i % 50)::INTEGER AS v
+FROM range(400000) t(i);
+
+statement ok
+CREATE TABLE all_nulls(k BIGINT, v INTEGER);
+
+statement ok
+INSERT INTO all_nulls SELECT NULL, i % 10 FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE empty_t(k BIGINT, v INTEGER);
+
+statement ok
+CREATE TABLE ty(
+	ti TINYINT,
+	si SMALLINT,
+	i INTEGER,
+	bi BIGINT,
+	ut UTINYINT,
+	ub UBIGINT,
+	h HUGEINT,
+	dec DECIMAL(18, 3),
+	f FLOAT,
+	d DOUBLE,
+	dt DATE,
+	tm TIME,
+	ts TIMESTAMP,
+	tstz TIMESTAMPTZ,
+	tz TIMETZ,
+	b BOOLEAN,
+	iv INTERVAL,
+	nc VARCHAR COLLATE NOCASE,
+	v INTEGER
+);
+
+statement ok
+INSERT INTO ty SELECT
+	((i % 100) - 50)::TINYINT,
+	((i % 1000) - 500)::SMALLINT,
+	(i % 5000)::INTEGER,
+	(i * 10)::BIGINT,
+	(i % 200)::UTINYINT,
+	(i * 10)::UBIGINT,
+	((i % 5 - 2)::HUGEINT * 100000000000000000000000000000000000::HUGEINT + i),
+	((i % 10000)::DECIMAL(18, 3) / 1000),
+	CASE i % 10 WHEN 0 THEN 'nan'::FLOAT WHEN 1 THEN 'inf'::FLOAT WHEN 2 THEN '-inf'::FLOAT WHEN 3 THEN 0.0::FLOAT WHEN 4 THEN -0.0::FLOAT WHEN 5 THEN NULL ELSE (i % 7)::FLOAT - 3.5::FLOAT END,
+	CASE i % 10 WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN 'inf'::DOUBLE WHEN 2 THEN '-inf'::DOUBLE WHEN 3 THEN 0.0::DOUBLE WHEN 4 THEN -0.0::DOUBLE WHEN 5 THEN NULL ELSE (i % 7)::DOUBLE - 3.5::DOUBLE END,
+	DATE '2020-01-01' + (i % 1000)::INTEGER,
+	TIME '00:00:00' + INTERVAL (i % 3600) SECOND,
+	TIMESTAMP '2020-01-01 00:00:00' + INTERVAL (i % 10000) MINUTE,
+	to_timestamp(1577836800 + (i % 10000) * 60),
+	CASE i % 3 WHEN 0 THEN '23:30:00+15'::TIMETZ WHEN 1 THEN '01:00:00+00'::TIMETZ ELSE '23:00:00-15'::TIMETZ END,
+	i % 2 = 0,
+	INTERVAL (i % 30) DAY,
+	CASE WHEN i < 500 THEN 'Z' || printf('%04d', i) ELSE 'a' || printf('%04d', i) END,
+	(i % 7)::INTEGER
+FROM range(1000) t(i);
+
+statement ok
+SET threads = 1;
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT min(k) FROM big_t WHERE v = 3;
+----
+analyzed_plan	<REGEX>:(?s).*"Table": "[^"]*[.]big_t".*Dynamic Filter \(k\).*"row_groups_scanned": 1,.*"total_row_groups_to_scan": 5.*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT max(k) FROM big_t WHERE v = 3;
+----
+analyzed_plan	<REGEX>:(?s).*"Table": "[^"]*[.]big_t".*Dynamic Filter \(k\).*"row_groups_scanned": 1,.*"total_row_groups_to_scan": 5.*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT min(k) FROM rev_t WHERE v = 3;
+----
+analyzed_plan	<REGEX>:(?s).*"Table": "[^"]*[.]rev_t".*Dynamic Filter \(k\).*"row_groups_scanned": 1,.*"total_row_groups_to_scan": 5.*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT min(s) FROM str_t WHERE v = 3;
+----
+analyzed_plan	<REGEX>:(?s).*"Table": "[^"]*[.]str_t".*Dynamic Filter \(s\).*"row_groups_scanned": 1,.*"total_row_groups_to_scan": 5.*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT min(k) FILTER (WHERE v = 3) FROM rev_t;
+----
+analyzed_plan	<REGEX>:(?s).*"Table": "[^"]*[.]rev_t".*Dynamic Filter \(k\).*"row_groups_scanned": 1,.*"total_row_groups_to_scan": 5.*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT min(big_t.k) FROM big_t JOIN small_t ON big_t.v = small_t.v;
+----
+analyzed_plan	<REGEX>:(?s).*"Table": "[^"]*[.]big_t".*Dynamic Filter \(k\).*"row_groups_scanned": 1,.*"total_row_groups_to_scan": 5.*
+
+foreach disabled 'min_max_dynamic_filter' ''
+
+statement ok
+SET disabled_optimizers = {disabled};
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads};
+
+query I
+SELECT min(k) FROM big_t WHERE v = 3;
+----
+3
+
+query I
+SELECT max(k) FROM big_t WHERE v = 3;
+----
+599903
+
+query I
+SELECT min(k) FROM rev_t WHERE v = 3;
+----
+97
+
+query I
+SELECT max(k) FROM rev_t WHERE v = 3;
+----
+599997
+
+query I
+SELECT min(k) FROM shuffled_t WHERE v = 3;
+----
+57
+
+query I
+SELECT max(k) FROM shuffled_t WHERE v = 3;
+----
+599957
+
+query I
+SELECT min(s) FROM str_t WHERE v = 3;
+----
+00000097
+
+query I
+SELECT max(s) FROM str_t WHERE v = 3;
+----
+00599997
+
+query I
+SELECT min(ls) FROM str_t WHERE v = 3;
+----
+same_prefix_0000000000000097
+
+query I
+SELECT max(ls) FROM str_t WHERE v = 3;
+----
+same_prefix_0000000000599997
+
+query I
+SELECT min(k) FILTER (WHERE v = 3) FROM rev_t;
+----
+97
+
+query I
+SELECT max(k) FILTER (WHERE v = 3) FROM big_t;
+----
+599903
+
+query I
+SELECT min(big_t.k) FROM big_t JOIN small_t ON big_t.v = small_t.v;
+----
+3
+
+query I
+SELECT min(k::BIGINT) FROM int_t WHERE v = 3;
+----
+3
+
+query I
+SELECT min(k) FROM big_t WHERE v = 999;
+----
+NULL
+
+query I
+SELECT max(k) FROM big_t WHERE v = 999;
+----
+NULL
+
+query I
+SELECT min(k) FROM empty_t WHERE v = 3;
+----
+NULL
+
+query I
+SELECT min(k) FROM all_nulls WHERE v = 3;
+----
+NULL
+
+query I
+SELECT min(k) FROM null_groups WHERE v = 3;
+----
+200003
+
+query I
+SELECT max(k) FROM null_groups WHERE v = 3;
+----
+399953
+
+query I
+SELECT min(ti) FROM ty WHERE v = 1;
+----
+-50
+
+query I
+SELECT max(si) FROM ty WHERE v = 1;
+----
+495
+
+query I
+SELECT min(i) FROM ty WHERE v = 1;
+----
+1
+
+query I
+SELECT max(bi) FROM ty WHERE v = 1;
+----
+9950
+
+query I
+SELECT min(ut) FROM ty WHERE v = 1;
+----
+0
+
+query I
+SELECT max(ub) FROM ty WHERE v = 1;
+----
+9950
+
+query I
+SELECT min(h) FROM ty WHERE v = 1;
+----
+-199999999999999999999999999999999985
+
+query I
+SELECT max(h) FROM ty WHERE v = 1;
+----
+200000000000000000000000000000000974
+
+query I
+SELECT min(dec) FROM ty WHERE v = 1;
+----
+0.001
+
+query I
+SELECT max(dec) FROM ty WHERE v = 1;
+----
+0.995
+
+query I
+SELECT min(f) FROM ty WHERE v = 1;
+----
+-inf
+
+query I
+SELECT max(f) FROM ty WHERE v = 1;
+----
+nan
+
+query I
+SELECT min(d) FROM ty WHERE v = 1;
+----
+-inf
+
+query I
+SELECT max(d) FROM ty WHERE v = 1;
+----
+nan
+
+query I
+SELECT min(d) FROM ty WHERE v = 1 AND d IS NOT NULL AND NOT isnan(d) AND isfinite(d);
+----
+-2.5
+
+query I
+SELECT min(dt) FROM ty WHERE v = 1;
+----
+2020-01-02
+
+query I
+SELECT max(tm) FROM ty WHERE v = 1;
+----
+00:16:35
+
+query I
+SELECT min(ts) FROM ty WHERE v = 1;
+----
+2020-01-01 00:01:00
+
+query I
+SELECT max(tstz) FROM ty WHERE v = 1;
+----
+2020-01-01 16:35:00+00
+
+query I
+SELECT min(nc) FROM ty WHERE v = 1;
+----
+a0505
+
+endloop
+
+endloop
+
+statement ok
+SET disabled_optimizers = '';
+
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE prep_t AS SELECT i::BIGINT AS k, (i % 10)::INTEGER AS v FROM range(300000) t(i);
+
+statement ok
+PREPARE p_min AS SELECT min(k) FROM prep_t WHERE v = 3;
+
+query I
+EXECUTE p_min;
+----
+3
+
+statement ok
+DELETE FROM prep_t WHERE k < 150000;
+
+query I
+EXECUTE p_min;
+----
+150003
+
+statement ok
+INSERT INTO prep_t VALUES (1, 3);
+
+query I
+EXECUTE p_min;
+----
+1
+
+statement ok
+CREATE TABLE throw_t AS
+SELECT i::BIGINT AS k, CASE WHEN i = 250000 THEN 'bad' ELSE '1' END AS tag
+FROM range(300000) t(i);
+
+statement error
+SELECT min(k) FROM throw_t WHERE CAST(tag AS INTEGER) > 0;
+----
+Conversion Error
+
+statement ok
+CREATE SEQUENCE s_vol;
+
+query I
+SELECT min(k) FROM int_t WHERE nextval('s_vol') > 0;
+----
+0
+
+query I
+SELECT currval('s_vol');
+----
+300000
+
+statement ok
+CREATE TABLE single_lhs AS SELECT i::BIGINT AS k FROM range(300000) t(i);
+
+statement ok
+CREATE TABLE single_rhs(k BIGINT, val BIGINT);
+
+statement ok
+INSERT INTO single_rhs VALUES (250000, 1), (250000, 2);
+
+statement error
+SELECT min(k) FROM single_lhs WHERE (SELECT val FROM single_rhs WHERE single_rhs.k = single_lhs.k) IS NULL;
+----
+More than one row returned by a subquery
+
+statement ok
+CREATE TABLE dml_t AS SELECT i::BIGINT AS k, (i % 10)::INTEGER AS v FROM range(200000) t(i);
+
+query I
+WITH removed AS (DELETE FROM dml_t WHERE k < 10 RETURNING k)
+SELECT min(k) FROM dml_t WHERE v = 3;
+----
+13
+
+statement ok
+SET explain_output = 'optimized_only';
+
+query II
+EXPLAIN SELECT min(k) FROM big_t WHERE v = 3;
+----
+logical_opt	<REGEX>:.*Dynamic Filter \(k\).*
+
+query II
+EXPLAIN SELECT max(k) FROM big_t WHERE v = 3;
+----
+logical_opt	<REGEX>:.*Dynamic Filter \(k\).*
+
+query II
+EXPLAIN SELECT min(s) FROM str_t WHERE v = 3;
+----
+logical_opt	<REGEX>:.*Dynamic Filter \(s\).*
+
+query II
+EXPLAIN SELECT min(k) FILTER (WHERE v = 3) FROM big_t;
+----
+logical_opt	<REGEX>:.*Dynamic Filter \(k\).*
+
+query II
+EXPLAIN SELECT min(d) FROM ty WHERE v = 1;
+----
+logical_opt	<REGEX>:.*Dynamic Filter \(d\).*
+
+query II
+EXPLAIN SELECT min(dec) FROM ty WHERE v = 1;
+----
+logical_opt	<REGEX>:.*Dynamic Filter \(dec\).*
+
+query II
+EXPLAIN SELECT min(dt) FROM ty WHERE v = 1;
+----
+logical_opt	<REGEX>:.*Dynamic Filter \(dt\).*
+
+query II
+EXPLAIN SELECT min(tstz) FROM ty WHERE v = 1;
+----
+logical_opt	<REGEX>:.*Dynamic Filter \(tstz\).*
+
+query II
+EXPLAIN SELECT v, min(k) FROM big_t WHERE v = 3 GROUP BY v;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(k), count(*) FROM big_t WHERE v = 3;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(k), max(k) FROM big_t WHERE v = 3;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(k, 2) FROM big_t WHERE v = 3;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(k) EXPORT_STATE FROM big_t WHERE v = 3;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(k) FROM throw_t WHERE CAST(tag AS INTEGER) > 0;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(k) FROM int_t WHERE nextval('s_vol') > 0;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(s COLLATE NOCASE) FROM str_t WHERE v = 3;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(nc) FROM ty WHERE v = 1;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(tz) FROM ty WHERE v = 1;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(b) FROM ty WHERE v = 1;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(iv) FROM ty WHERE v = 1;
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+query II
+EXPLAIN SELECT min(k) FROM (SELECT k FROM rev_t WHERE v = 3 LIMIT 10);
+----
+logical_opt	<!REGEX>:.*Dynamic Filter.*
+
+load __TEST_DIR__/min_max_dynamic_filter_checkpoint.db
+
+statement ok
+CREATE TABLE cp_t AS SELECT i::BIGINT AS k, (i % 100)::INTEGER AS v FROM range(600000) t(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET explain_output = 'optimized_only';
+
+query II
+EXPLAIN SELECT min(k) FROM cp_t;
+----
+logical_opt	<REGEX>:.*Dummy Scan.*

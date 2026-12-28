@@ -31,6 +31,7 @@
 #include "duckdb/optimizer/join_simplification.hpp"
 #include "duckdb/optimizer/limit_pushdown.hpp"
 #include "duckdb/optimizer/mark_join_simplifier.hpp"
+#include "duckdb/optimizer/min_max_dynamic_filter.hpp"
 #include "duckdb/optimizer/regex_range_filter.hpp"
 #include "duckdb/optimizer/remove_duplicate_groups.hpp"
 #include "duckdb/optimizer/remove_redundant_distinct.hpp"
@@ -636,6 +637,11 @@ void Optimizer::RunBuiltInOptimizers() {
 	RunOptimizer(OptimizerType::GROUP_BY_TOP_KEY, [&]() {
 		GroupByTopKey group_by_top_key(*this);
 		plan = group_by_top_key.Optimize(std::move(plan));
+	});
+
+	RunOptimizer(OptimizerType::MIN_MAX_DYNAMIC_FILTER, [&]() {
+		MinMaxDynamicFilter min_max_dynamic_filter(context);
+		min_max_dynamic_filter.Optimize(*plan);
 	});
 }
 
