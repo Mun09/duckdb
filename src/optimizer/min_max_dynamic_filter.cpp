@@ -4,10 +4,16 @@
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
+#include "duckdb/function/lambda_functions.hpp"
+#include "duckdb/function/scalar/compressed_materialization_utils.hpp"
+#include "duckdb/function/window_function_decl.hpp"
 #include "duckdb/optimizer/join_filter_pushdown_optimizer.hpp"
 #include "duckdb/optimizer/topn_optimizer.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -55,6 +61,53 @@ bool IsSupportedDynamicFilterType(const LogicalType &type) {
 	}
 }
 
+bool ExpressionCanThrow(const Expression &expr) {
+	if (!expr.CanThrow()) {
+		return false;
+	}
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION: {
+		const auto &func = expr.Cast<BoundFunctionExpression>();
+		if (CMUtils::GetExpressionType(func) == CMExpressionType::NONE &&
+		    func.Function().GetErrorMode() == FunctionErrors::CAN_THROW_RUNTIME_ERROR) {
+			return true;
+		}
+		if (func.Function().HasBindLambdaCallback() && func.BindInfo()) {
+			const auto lambda_expr = func.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
+			if (lambda_expr && ExpressionCanThrow(*lambda_expr)) {
+				return true;
+			}
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_AGGREGATE: {
+		const auto &aggr = expr.Cast<BoundAggregateExpression>();
+		if (aggr.Function().GetErrorMode() == FunctionErrors::CAN_THROW_RUNTIME_ERROR) {
+			return true;
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_WINDOW: {
+		const auto &window = expr.Cast<BoundWindowExpression>();
+		const auto errors = window.AggregateFunction() ? window.AggregateFunction()->GetErrorMode()
+		                                               : window.WindowFunction()->GetErrorMode();
+		if (errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR) {
+			return true;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	bool child_can_throw = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!child_can_throw && ExpressionCanThrow(child)) {
+			child_can_throw = true;
+		}
+	});
+	return child_can_throw;
+}
+
 bool SubtreeCanSkipRows(const LogicalOperator &op) {
 	if (op.HasLocalSideEffects()) {
 		return false;
@@ -81,7 +134,7 @@ bool SubtreeCanSkipRows(const LogicalOperator &op) {
 			if (ExpressionFilter::IsPruningOnlyExpression(*filter.expr)) {
 				return;
 			}
-			if (filter.expr->CanThrow() || filter.expr->IsVolatile()) {
+			if (ExpressionCanThrow(*filter.expr) || filter.expr->IsVolatile()) {
 				filters_safe = false;
 			}
 		});
@@ -95,7 +148,7 @@ bool SubtreeCanSkipRows(const LogicalOperator &op) {
 	}
 	bool expressions_safe = true;
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expr) {
-		if ((*expr)->CanThrow() || (*expr)->IsVolatile()) {
+		if (ExpressionCanThrow(**expr) || (*expr)->IsVolatile()) {
 			expressions_safe = false;
 		}
 	});
@@ -154,7 +207,7 @@ void MinMaxDynamicFilter::TryOptimizeAggregate(LogicalAggregate &op, bool cte_co
 	if (aggr.IsVolatile() || aggr.CanThrow()) {
 		return;
 	}
-	if (aggr.GetFilter() && (aggr.GetFilter()->IsVolatile() || aggr.GetFilter()->CanThrow())) {
+	if (aggr.GetFilter() && (aggr.GetFilter()->IsVolatile() || ExpressionCanThrow(*aggr.GetFilter()))) {
 		return;
 	}
 	const auto &child_expr = *aggr.GetChildren()[0];
