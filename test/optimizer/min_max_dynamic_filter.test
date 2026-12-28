@@ -514,7 +514,7 @@ EXPLAIN SELECT min(k) FROM (SELECT k FROM rev_t WHERE v = 3 LIMIT 10);
 ----
 logical_opt	<!REGEX>:.*Dynamic Filter.*
 
-load __TEST_DIR__/min_max_dynamic_filter_checkpoint.db
+load {TEST_DIR}/min_max_dynamic_filter_checkpoint.db
 
 statement ok
 CREATE TABLE cp_t AS SELECT i::BIGINT AS k, (i % 100)::INTEGER AS v FROM range(600000) t(i);
